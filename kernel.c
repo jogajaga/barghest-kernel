@@ -60,8 +60,29 @@ struct idt_pointer {
     unsigned address;
 } __attribute__((packed));
 
+enum { user_base = 0x800000, user_stack_top = user_base + 8192 };
+extern const char user_demo_start[], user_demo_fault[], user_demo_write_fault[];
+extern void enter_user(unsigned address, unsigned stack);
+extern void (*const syscall_stub)(void);
+extern unsigned tss_descriptor[2];
+static unsigned tss[26];
+static unsigned char interrupt_stack[8192] __attribute__((aligned(16)));
+
+static void setup_task_state(void)
+{
+    unsigned base = (unsigned)tss;
+    tss[1] = (unsigned)(interrupt_stack + sizeof interrupt_stack);
+    tss[2] = 0x10;
+    tss[25] = (unsigned)sizeof tss << 16;
+    tss_descriptor[0] = (sizeof tss - 1) | (base << 16);
+    tss_descriptor[1] = (base & 0xff000000u) | 0x8900u | ((base >> 16) & 0xffu);
+    unsigned short selector = 0x28;
+    __asm__ volatile ("ltr %0" : : "r"(selector) : "memory");
+}
+
 struct interrupt_frame {
-    unsigned vector, error, instruction;
+    unsigned edi, esi, ebp, saved_esp, ebx, edx, ecx, eax;
+    unsigned vector, error, instruction, cs;
 };
 
 extern void (*const interrupt_stubs[33])(void);
@@ -69,12 +90,31 @@ static struct idt_gate idt[256];
 static volatile unsigned ticks;
 enum { timer_hz = 100 };
 
-void interrupt_dispatch(const struct interrupt_frame *frame)
+int interrupt_dispatch(struct interrupt_frame *frame)
 {
     if (frame->vector == 32) {
         ++ticks;
         outb(0x20, 0x20);
-        return;
+        return 0;
+    }
+    int user = (frame->cs & 3u) == 3u;
+    if (user && frame->vector == 128) {
+        if (frame->eax == 2) {
+            serial_write("User program exited.\r\n");
+            return 1;
+        }
+        if (frame->eax == 1 && frame->ebx >= user_base && frame->ebx < user_base + 4096u &&
+            frame->ecx <= 256u && frame->ecx <= user_base + 4096u - frame->ebx) {
+            const char *buffer = (const void *)frame->ebx;
+            for (unsigned i = 0; i < frame->ecx; ++i) {
+                char byte[] = {buffer[i], 0};
+                serial_write(byte);
+            }
+            frame->eax = frame->ecx;
+        } else {
+            frame->eax = ~0u;
+        }
+        return 0;
     }
     serial_write("CPU exception ");
     serial_number(frame->vector, 10);
@@ -92,10 +132,15 @@ void interrupt_dispatch(const struct interrupt_frame *frame)
         serial_write(frame->error & 4 ? ", user" : ", supervisor");
     }
     serial_write("\r\n");
+    if (user) {
+        serial_write("User program terminated.\r\n");
+        return 1;
+    }
     if (frame->vector != 3) {
         for (;;)
             __asm__ volatile ("cli; hlt");
     }
+    return 0;
 }
 
 static void pic_write(unsigned short port, unsigned char value)
@@ -112,6 +157,9 @@ static void interrupts_init(void)
         unsigned address = (unsigned)interrupt_stubs[i];
         idt[i] = (struct idt_gate){address, cs, 0, 0x8e, address >> 16};
     }
+    unsigned syscall_address = (unsigned)syscall_stub;
+    idt[128] = (struct idt_gate){syscall_address, cs, 0, 0xee, syscall_address >> 16};
+    setup_task_state();
     struct idt_pointer pointer = {sizeof idt - 1, (unsigned)idt};
     __asm__ volatile ("lidt %0" : : "m"(pointer) : "memory");
 
@@ -222,6 +270,16 @@ enum {
 static unsigned page_directory[table_entries] __attribute__((aligned(page_size)));
 static unsigned kernel_table[table_entries] __attribute__((aligned(page_size)));
 static unsigned scratch_table[table_entries] __attribute__((aligned(page_size)));
+static unsigned user_table[table_entries] __attribute__((aligned(page_size)));
+static unsigned char user_stack[page_size] __attribute__((aligned(page_size)));
+
+static void run_user_demo(const char *entry)
+{
+    for (unsigned i = 0; i < sizeof user_stack; ++i)
+        user_stack[i] = 0;
+    unsigned offset = (unsigned)entry - (unsigned)user_demo_start;
+    enter_user(user_base + offset, user_stack_top);
+}
 extern const char kernel_start[], kernel_writable_start[];
 
 static void paging_init(void)
@@ -234,6 +292,10 @@ static void paging_init(void)
     }
     page_directory[0] = (unsigned)kernel_table | page_present | page_writable;
     page_directory[1] = (unsigned)scratch_table | page_present | page_writable;
+    const unsigned user_access = 4u;
+    user_table[0] = (unsigned)user_demo_start | page_present | user_access;
+    user_table[1] = (unsigned)user_stack | page_present | page_writable | user_access;
+    page_directory[2] = (unsigned)user_table | page_present | page_writable | user_access;
     __asm__ volatile ("mov %0, %%cr3" : : "r"((unsigned)page_directory) : "memory");
 
     unsigned control;
@@ -326,7 +388,7 @@ static void console(void)
             line[length] = 0;
             serial_write("\r\n");
             if (same_command(line, "help"))
-                serial_write("Commands: help, about, uptime, meminfo, memtest, vmtest, trap\r\n");
+                serial_write("Commands: help, about, uptime, meminfo, memtest, vmtest, trap, userdemo, userfault, userwrite\r\n");
             else if (same_command(line, "about"))
                 serial_write("Barghest Kernel / x86\r\n");
             else if (same_command(line, "uptime")) {
@@ -341,6 +403,12 @@ static void console(void)
                 memory_test(1);
             } else if (same_command(line, "trap")) {
                 __asm__ volatile ("int3");
+            } else if (same_command(line, "userdemo")) {
+                run_user_demo(user_demo_start);
+            } else if (same_command(line, "userfault")) {
+                run_user_demo(user_demo_fault);
+            } else if (same_command(line, "userwrite")) {
+                run_user_demo(user_demo_write_fault);
             } else if (length)
                 serial_write("Unknown command. Type help.\r\n");
             length = 0;

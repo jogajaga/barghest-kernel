@@ -21,10 +21,14 @@ Use a UTF-8 terminal with ANSI true-color support. Available commands:
 - `meminfo` shows free 4 KiB physical pages below 4 GiB.
 - `memtest` allocates, checks and releases one physical page.
 - `vmtest` verifies two virtual aliases of one physical page and releases it.
+- `userdemo` runs a built-in ring 3 program that writes to the console and exits.
+- `userfault` and `userwrite` check that ring 3 cannot read or write a kernel page.
 - `help` and `about` show console and kernel information.
 
 The physical allocator uses the Multiboot memory map. Paging protects the
 kernel code and read-only data from writes and leaves address zero unmapped.
-The current console still runs in supervisor mode.
+The console runs in supervisor mode. Built-in user programs have a separate
+stack, a read-only code page, and a minimal `int 0x80` interface for write and
+exit. This prototype runs one built-in user program at a time.
 Press Ctrl+C to exit QEMU.
 `make` alone builds `build/barghest.elf`.
