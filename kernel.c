@@ -88,6 +88,7 @@ struct interrupt_frame {
 extern void (*const interrupt_stubs[33])(void);
 static struct idt_gate idt[256];
 static volatile unsigned ticks;
+static unsigned user_started;
 enum { timer_hz = 100 };
 
 int interrupt_dispatch(struct interrupt_frame *frame)
@@ -95,6 +96,10 @@ int interrupt_dispatch(struct interrupt_frame *frame)
     if (frame->vector == 32) {
         ++ticks;
         outb(0x20, 0x20);
+        if ((frame->cs & 3u) == 3u && ticks - user_started >= 2u * timer_hz) {
+            serial_write("User program timed out.\r\n");
+            return 1;
+        }
         return 0;
     }
     int user = (frame->cs & 3u) == 3u;
@@ -219,8 +224,8 @@ static void map_pages(unsigned long long start, unsigned long long end, int avai
 
 static int memory_init(const unsigned *info)
 {
-    /* The loader-owned map is consumed at startup. Modules are unsupported. */
-    if (!(info[0] & (1u << 6)) || (info[0] & (1u << 3) && info[5] != 0))
+    /* The loader-owned map is consumed before paging is enabled. */
+    if (!(info[0] & (1u << 6)))
         return 0;
     unsigned size = info[11], address = info[12];
     if (!size || !address || size > ~0u - address)
@@ -273,12 +278,49 @@ static unsigned scratch_table[table_entries] __attribute__((aligned(page_size)))
 static unsigned user_table[table_entries] __attribute__((aligned(page_size)));
 static unsigned char user_stack[page_size] __attribute__((aligned(page_size)));
 
-static void run_user_demo(const char *entry)
+static unsigned char program_image[page_size] __attribute__((aligned(page_size)));
+static unsigned program_size;
+enum { program_header_size = 4, page_user = 4 };
+
+static void load_program(const unsigned *info)
+{
+    if (!(info[0] & (1u << 3)) || !info[5])
+        return;
+    if (info[5] != 1 || !info[6] || (info[6] & 3u) || info[6] > ~0u - 15u) {
+        serial_write("Expected one Multiboot program module.\r\n");
+        return;
+    }
+    const unsigned *module = (const void *)info[6];
+    unsigned start = module[0], end = module[1];
+    if (!start || end <= start || end - start <= program_header_size || end - start > page_size) {
+        serial_write("Invalid program module size.\r\n");
+        return;
+    }
+    const unsigned char *image = (const void *)start;
+    if (image[0] != 'B' || image[1] != 'G' || image[2] != 'X' || image[3] != '1') {
+        serial_write("Unsupported program module format.\r\n");
+        return;
+    }
+    program_size = end - start;
+    for (unsigned i = 0; i < program_size; ++i)
+        program_image[i] = image[i];
+}
+
+static void run_user_image(unsigned physical, unsigned offset)
 {
     for (unsigned i = 0; i < sizeof user_stack; ++i)
         user_stack[i] = 0;
-    unsigned offset = (unsigned)entry - (unsigned)user_demo_start;
+    user_table[0] = physical | page_present | page_user;
+    __asm__ volatile ("invlpg (%0)" : : "r"(user_base) : "memory");
+    user_started = ticks;
     enter_user(user_base + offset, user_stack_top);
+    user_table[0] = 0;
+    __asm__ volatile ("invlpg (%0)" : : "r"(user_base) : "memory");
+}
+
+static void run_user_demo(const char *entry)
+{
+    run_user_image((unsigned)user_demo_start, (unsigned)entry - (unsigned)user_demo_start);
 }
 extern const char kernel_start[], kernel_writable_start[];
 
@@ -292,10 +334,8 @@ static void paging_init(void)
     }
     page_directory[0] = (unsigned)kernel_table | page_present | page_writable;
     page_directory[1] = (unsigned)scratch_table | page_present | page_writable;
-    const unsigned user_access = 4u;
-    user_table[0] = (unsigned)user_demo_start | page_present | user_access;
-    user_table[1] = (unsigned)user_stack | page_present | page_writable | user_access;
-    page_directory[2] = (unsigned)user_table | page_present | page_writable | user_access;
+    user_table[1] = (unsigned)user_stack | page_present | page_writable | page_user;
+    page_directory[2] = (unsigned)user_table | page_present | page_writable | page_user;
     __asm__ volatile ("mov %0, %%cr3" : : "r"((unsigned)page_directory) : "memory");
 
     unsigned control;
@@ -388,7 +428,7 @@ static void console(void)
             line[length] = 0;
             serial_write("\r\n");
             if (same_command(line, "help"))
-                serial_write("Commands: help, about, uptime, meminfo, memtest, vmtest, trap, userdemo, userfault, userwrite\r\n");
+                serial_write("Commands: help, about, uptime, meminfo, memtest, vmtest, trap, userdemo, userfault, userwrite, run\r\n");
             else if (same_command(line, "about"))
                 serial_write("Barghest Kernel / x86\r\n");
             else if (same_command(line, "uptime")) {
@@ -409,6 +449,11 @@ static void console(void)
                 run_user_demo(user_demo_fault);
             } else if (same_command(line, "userwrite")) {
                 run_user_demo(user_demo_write_fault);
+            } else if (same_command(line, "run")) {
+                if (program_size)
+                    run_user_image((unsigned)program_image, program_header_size);
+                else
+                    serial_write("No boot program loaded.\r\n");
             } else if (length)
                 serial_write("Unknown command. Type help.\r\n");
             length = 0;
@@ -435,6 +480,7 @@ void kernel_main(unsigned int multiboot_magic, const unsigned *info)
     }
     if (!memory_init(info))
         serial_write("Physical memory map unavailable.\r\n");
+    load_program(info);
     paging_init();
     interrupts_init();
     serial_write("Barghest kernel booted.\r\n");
