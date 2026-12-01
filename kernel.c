@@ -39,7 +39,7 @@ static void serial_write(const char *message)
 static void show_emblem(void)
 {
     const char *const blocks[] = {" ", "▄", "▀", "█"};
-    serial_write("\033[38;2;190;255;0;48;2;0;0;0m");
+    serial_write("\033[38;2;190;255;0m");
     for (unsigned row = 0; row < emblem_height; row += 2) {
         for (unsigned column = 0; column < emblem_width; ++column) {
             unsigned shift = (unsigned)emblem_width - 1u - column;
