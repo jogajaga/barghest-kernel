@@ -18,6 +18,15 @@ stack_top:
 _start:
     cli
     cld
+    lgdt gdt_pointer
+    ljmp $0x08, $flat_segments
+flat_segments:
+    mov $0x10, %cx
+    mov %cx, %ds
+    mov %cx, %es
+    mov %cx, %fs
+    mov %cx, %gs
+    mov %cx, %ss
     mov $stack_top, %esp
     xor %ebp, %ebp
     sub $8, %esp
@@ -59,6 +68,15 @@ interrupt_common:
     iret
 
 .section .rodata, "a"
+.align 4
+gdt:
+    .quad 0
+    .quad 0x00cf9b000000ffff
+    .quad 0x00cf93000000ffff
+gdt_pointer:
+    .word gdt_pointer - gdt - 1
+    .long gdt
+
 .align 4
 .global interrupt_stubs
 interrupt_stubs:

@@ -20,9 +20,11 @@ Use a UTF-8 terminal with ANSI true-color support. Available commands:
 - `trap` deliberately triggers a breakpoint and returns to the console.
 - `meminfo` shows free 4 KiB physical pages below 4 GiB.
 - `memtest` allocates, checks and releases one physical page.
+- `vmtest` verifies two virtual aliases of one physical page and releases it.
 - `help` and `about` show console and kernel information.
 
-The physical allocator uses the Multiboot memory map. Paging and user mode
-are outside this prototype.
+The physical allocator uses the Multiboot memory map. Paging protects the
+kernel code and read-only data from writes and leaves address zero unmapped.
+The current console still runs in supervisor mode.
 Press Ctrl+C to exit QEMU.
 `make` alone builds `build/barghest.elf`.

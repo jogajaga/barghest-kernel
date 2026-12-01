@@ -82,6 +82,15 @@ void interrupt_dispatch(const struct interrupt_frame *frame)
     serial_number(frame->instruction, 16);
     serial_write(", error=0x");
     serial_number(frame->error, 16);
+    if (frame->vector == 14) {
+        unsigned address;
+        __asm__ volatile ("mov %%cr2, %0" : "=r"(address));
+        serial_write(", address=0x");
+        serial_number(address, 16);
+        serial_write(frame->error & 1 ? " protection violation" : " page not present");
+        serial_write(frame->error & 2 ? ", write" : ", read");
+        serial_write(frame->error & 4 ? ", user" : ", supervisor");
+    }
     serial_write("\r\n");
     if (frame->vector != 3) {
         for (;;)
@@ -203,20 +212,72 @@ static unsigned allocate_page(void)
     return 0;
 }
 
-static void memory_test(void)
+enum {
+    table_entries = 1024,
+    page_present = 1u,
+    page_writable = 2u,
+    scratch_base = 1u << 22,
+};
+
+static unsigned page_directory[table_entries] __attribute__((aligned(page_size)));
+static unsigned kernel_table[table_entries] __attribute__((aligned(page_size)));
+static unsigned scratch_table[table_entries] __attribute__((aligned(page_size)));
+extern const char kernel_start[], kernel_writable_start[];
+
+static void paging_init(void)
+{
+    for (unsigned address = (unsigned)kernel_start; address < (unsigned)kernel_end; address += page_size) {
+        unsigned flags = page_present;
+        if (address >= (unsigned)kernel_writable_start)
+            flags |= page_writable;
+        kernel_table[address / page_size] = address | flags;
+    }
+    page_directory[0] = (unsigned)kernel_table | page_present | page_writable;
+    page_directory[1] = (unsigned)scratch_table | page_present | page_writable;
+    __asm__ volatile ("mov %0, %%cr3" : : "r"((unsigned)page_directory) : "memory");
+
+    unsigned control;
+    __asm__ volatile ("mov %%cr0, %0" : "=r"(control));
+    control |= (1u << 31) | (1u << 16); /* Paging and supervisor write-protect. */
+    __asm__ volatile ("mov %0, %%cr0" : : "r"(control) : "memory");
+}
+
+static void set_scratch_page(unsigned slot, unsigned entry)
+{
+    scratch_table[slot] = entry;
+    unsigned address = scratch_base + slot * page_size;
+    __asm__ volatile ("invlpg (%0)" : : "r"(address) : "memory");
+}
+
+static void memory_test(int test_alias)
 {
     unsigned before = free_pages;
-    unsigned address = allocate_page();
-    if (!address) {
+    unsigned physical = allocate_page();
+    if (!physical) {
         serial_write("No physical page available.\r\n");
         return;
     }
-    volatile unsigned *page = (void *)address;
-    page[0] = 0x1234abcd;
-    page[page_size / sizeof *page - 1] = 0xa5a5a5a5;
-    int ok = page[0] == 0x1234abcd && page[page_size / sizeof *page - 1] == 0xa5a5a5a5;
-    map_pages(address, (unsigned long long)address + page_size, 1);
-    serial_write(ok && free_pages == before ? "Physical page test passed.\r\n" : "Physical page test failed.\r\n");
+
+    unsigned entry = physical | page_present | page_writable;
+    set_scratch_page(0, entry);
+    if (test_alias)
+        set_scratch_page(1, physical | page_present);
+
+    volatile unsigned *writable = (void *)scratch_base;
+    const volatile unsigned *readable = test_alias ? (void *)(scratch_base + page_size) : writable;
+    writable[0] = 0x1234abcd;
+    writable[page_size / sizeof *writable - 1] = 0xa5a5a5a5;
+    int ok = readable[0] == 0x1234abcd && readable[page_size / sizeof *writable - 1] == 0xa5a5a5a5;
+
+    if (test_alias)
+        set_scratch_page(1, 0);
+    set_scratch_page(0, 0);
+    map_pages(physical, (unsigned long long)physical + page_size, 1);
+    ok = ok && free_pages == before;
+    if (test_alias)
+        serial_write(ok ? "Virtual page test passed.\r\n" : "Virtual page test failed.\r\n");
+    else
+        serial_write(ok ? "Physical page test passed.\r\n" : "Physical page test failed.\r\n");
 }
 
 static void show_emblem(void)
@@ -265,7 +326,7 @@ static void console(void)
             line[length] = 0;
             serial_write("\r\n");
             if (same_command(line, "help"))
-                serial_write("Commands: help, about, uptime, meminfo, memtest, trap\r\n");
+                serial_write("Commands: help, about, uptime, meminfo, memtest, vmtest, trap\r\n");
             else if (same_command(line, "about"))
                 serial_write("Barghest Kernel / x86\r\n");
             else if (same_command(line, "uptime")) {
@@ -275,7 +336,9 @@ static void console(void)
                 serial_number(free_pages, 10);
                 serial_write(" free physical pages (4 KiB each).\r\n");
             } else if (same_command(line, "memtest")) {
-                memory_test();
+                memory_test(0);
+            } else if (same_command(line, "vmtest")) {
+                memory_test(1);
             } else if (same_command(line, "trap")) {
                 __asm__ volatile ("int3");
             } else if (length)
@@ -304,6 +367,7 @@ void kernel_main(unsigned int multiboot_magic, const unsigned *info)
     }
     if (!memory_init(info))
         serial_write("Physical memory map unavailable.\r\n");
+    paging_init();
     interrupts_init();
     serial_write("Barghest kernel booted.\r\n");
     show_emblem();
