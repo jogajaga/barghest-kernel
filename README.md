@@ -13,7 +13,7 @@ Install GCC with x86 32-bit code generation, GNU binutils, Make and
 make run
 ```
 
-The terminal displays the yellow Barghest emblem and the `barghest>` prompt.
-Use a UTF-8 terminal with ANSI color support. Type `help` or `about`.
+The terminal displays the acid-green Barghest emblem and the `barghest>` prompt.
+Use a UTF-8 terminal with ANSI true-color support. Type `help` or `about`.
 Press Ctrl+C to exit QEMU.
 `make` alone builds `build/barghest.elf`.
