@@ -14,6 +14,15 @@ make run
 ```
 
 The terminal displays the acid-green Barghest emblem and the `barghest>` prompt.
-Use a UTF-8 terminal with ANSI true-color support. Type `help` or `about`.
+Use a UTF-8 terminal with ANSI true-color support. Available commands:
+
+- `uptime` shows elapsed seconds using interrupts from the PIT.
+- `trap` deliberately triggers a breakpoint and returns to the console.
+- `meminfo` shows free 4 KiB physical pages below 4 GiB.
+- `memtest` allocates, checks and releases one physical page.
+- `help` and `about` show console and kernel information.
+
+The physical allocator uses the Multiboot memory map. Paging and user mode
+are outside this prototype.
 Press Ctrl+C to exit QEMU.
 `make` alone builds `build/barghest.elf`.

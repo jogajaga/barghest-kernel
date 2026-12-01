@@ -36,6 +36,189 @@ static void serial_write(const char *message)
     }
 }
 
+static void serial_number(unsigned value, unsigned base)
+{
+    const char digits[] = "0123456789abcdef";
+    char text[12];
+    unsigned position = sizeof text - 1;
+    text[position] = 0;
+    do {
+        text[--position] = digits[value % base];
+        value /= base;
+    } while (value);
+    serial_write(text + position);
+}
+
+struct idt_gate {
+    unsigned short low, selector;
+    unsigned char zero, flags;
+    unsigned short high;
+} __attribute__((packed));
+
+struct idt_pointer {
+    unsigned short limit;
+    unsigned address;
+} __attribute__((packed));
+
+struct interrupt_frame {
+    unsigned vector, error, instruction;
+};
+
+extern void (*const interrupt_stubs[33])(void);
+static struct idt_gate idt[256];
+static volatile unsigned ticks;
+enum { timer_hz = 100 };
+
+void interrupt_dispatch(const struct interrupt_frame *frame)
+{
+    if (frame->vector == 32) {
+        ++ticks;
+        outb(0x20, 0x20);
+        return;
+    }
+    serial_write("CPU exception ");
+    serial_number(frame->vector, 10);
+    serial_write(" at EIP=0x");
+    serial_number(frame->instruction, 16);
+    serial_write(", error=0x");
+    serial_number(frame->error, 16);
+    serial_write("\r\n");
+    if (frame->vector != 3) {
+        for (;;)
+            __asm__ volatile ("cli; hlt");
+    }
+}
+
+static void pic_write(unsigned short port, unsigned char value)
+{
+    outb(port, value);
+    outb(0x80, 0);
+}
+
+static void interrupts_init(void)
+{
+    unsigned short cs;
+    __asm__ volatile ("mov %%cs, %0" : "=r"(cs));
+    for (unsigned i = 0; i < 33; ++i) {
+        unsigned address = (unsigned)interrupt_stubs[i];
+        idt[i] = (struct idt_gate){address, cs, 0, 0x8e, address >> 16};
+    }
+    struct idt_pointer pointer = {sizeof idt - 1, (unsigned)idt};
+    __asm__ volatile ("lidt %0" : : "m"(pointer) : "memory");
+
+    /* Remap the legacy PIC and mask all lines except PIT IRQ0. */
+    pic_write(0x20, 0x11);
+    pic_write(0xa0, 0x11);
+    pic_write(0x21, 0x20);
+    pic_write(0xa1, 0x28);
+    pic_write(0x21, 4);
+    pic_write(0xa1, 2);
+    pic_write(0x21, 1);
+    pic_write(0xa1, 1);
+    pic_write(0x21, 0xfe);
+    pic_write(0xa1, 0xff);
+    unsigned divisor = 1193182 / timer_hz;
+    outb(0x43, 0x34);
+    outb(0x40, divisor & 0xff);
+    outb(0x40, divisor >> 8);
+    __asm__ volatile ("sti" : : : "memory");
+}
+
+enum { page_size = 4096, page_count = 1 << 20 };
+static unsigned free_bitmap[page_count / 32];
+static unsigned free_pages;
+extern const char kernel_end[];
+
+struct memory_region {
+    unsigned size;
+    unsigned long long base, length;
+    unsigned type;
+} __attribute__((packed));
+
+static void map_pages(unsigned long long start, unsigned long long end, int available)
+{
+    const unsigned long long limit = 1ull << 32;
+    if (start >= end || start >= limit)
+        return;
+    if (end > limit)
+        end = limit;
+    if (available)
+        start += page_size - 1;
+    else
+        end += page_size - 1;
+    for (unsigned i = (unsigned)(start >> 12); i < (unsigned)(end >> 12); ++i) {
+        unsigned mask = 1u << (i % 32);
+        if (available) {
+            if (!(free_bitmap[i / 32] & mask))
+                ++free_pages;
+            free_bitmap[i / 32] |= mask;
+        } else {
+            if (free_bitmap[i / 32] & mask)
+                --free_pages;
+            free_bitmap[i / 32] &= ~mask;
+        }
+    }
+}
+
+static int memory_init(const unsigned *info)
+{
+    /* The loader-owned map is consumed at startup. Modules are unsupported. */
+    if (!(info[0] & (1u << 6)) || (info[0] & (1u << 3) && info[5] != 0))
+        return 0;
+    unsigned size = info[11], address = info[12];
+    if (!size || !address || size > ~0u - address)
+        return 0;
+
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        unsigned offset = 0;
+        while (offset < size) {
+            const struct memory_region *region = (const void *)(address + offset);
+            if (size - offset < sizeof *region || region->size < 20 ||
+                region->size > size - offset - 4)
+                return 0;
+            unsigned long long end = region->base + region->length;
+            if (end < region->base)
+                return 0;
+            if ((pass == 1 && region->type == 1) || (pass == 2 && region->type != 1))
+                map_pages(region->base, end, pass == 1);
+            offset += region->size + 4;
+        }
+    }
+    map_pages(0, (unsigned)kernel_end, 0);
+    map_pages(address, (unsigned long long)address + size, 0);
+    map_pages((unsigned)info, (unsigned long long)(unsigned)info + 52, 0);
+    return 1;
+}
+
+static unsigned allocate_page(void)
+{
+    for (unsigned word = 0; word < page_count / 32; ++word) {
+        if (free_bitmap[word]) {
+            unsigned bit = __builtin_ctz(free_bitmap[word]);
+            free_bitmap[word] &= ~(1u << bit);
+            --free_pages;
+            return (word * 32 + bit) * page_size;
+        }
+    }
+    return 0;
+}
+
+static void memory_test(void)
+{
+    unsigned before = free_pages;
+    unsigned address = allocate_page();
+    if (!address) {
+        serial_write("No physical page available.\r\n");
+        return;
+    }
+    volatile unsigned *page = (void *)address;
+    page[0] = 0x1234abcd;
+    page[page_size / sizeof *page - 1] = 0xa5a5a5a5;
+    int ok = page[0] == 0x1234abcd && page[page_size / sizeof *page - 1] == 0xa5a5a5a5;
+    map_pages(address, (unsigned long long)address + page_size, 1);
+    serial_write(ok && free_pages == before ? "Physical page test passed.\r\n" : "Physical page test failed.\r\n");
+}
+
 static void show_emblem(void)
 {
     const char *const blocks[] = {" ", "▄", "▀", "█"};
@@ -82,10 +265,20 @@ static void console(void)
             line[length] = 0;
             serial_write("\r\n");
             if (same_command(line, "help"))
-                serial_write("Commands: help, about\r\n");
+                serial_write("Commands: help, about, uptime, meminfo, memtest, trap\r\n");
             else if (same_command(line, "about"))
                 serial_write("Barghest Kernel / x86\r\n");
-            else if (length)
+            else if (same_command(line, "uptime")) {
+                serial_number(ticks / timer_hz, 10);
+                serial_write(" seconds since boot.\r\n");
+            } else if (same_command(line, "meminfo")) {
+                serial_number(free_pages, 10);
+                serial_write(" free physical pages (4 KiB each).\r\n");
+            } else if (same_command(line, "memtest")) {
+                memory_test();
+            } else if (same_command(line, "trap")) {
+                __asm__ volatile ("int3");
+            } else if (length)
                 serial_write("Unknown command. Type help.\r\n");
             length = 0;
             serial_write("barghest> ");
@@ -102,13 +295,16 @@ static void console(void)
     }
 }
 
-void kernel_main(unsigned int multiboot_magic)
+void kernel_main(unsigned int multiboot_magic, const unsigned *info)
 {
     serial_init();
     if (multiboot_magic != 0x2badb002u) {
         serial_write("Barghest: unexpected boot protocol.\r\n");
         return;
     }
+    if (!memory_init(info))
+        serial_write("Physical memory map unavailable.\r\n");
+    interrupts_init();
     serial_write("Barghest kernel booted.\r\n");
     show_emblem();
     console();
