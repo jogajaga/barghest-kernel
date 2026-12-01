@@ -12,7 +12,7 @@ build:
 build/boot.o: boot.S | build
 	$(CC) -m32 -c $< -o $@
 
-build/kernel.o: kernel.c | build
+build/kernel.o: kernel.c emblem.h | build
 	$(CC) $(CFLAGS) -c $< -o $@
 
 build/barghest.elf: build/boot.o build/kernel.o linker.ld
