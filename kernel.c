@@ -91,12 +91,80 @@ static volatile unsigned ticks;
 static unsigned user_started;
 enum { timer_hz = 100 };
 
+enum file_label { executable_file = 1, public_file, protected_file };
+enum process_domain { no_file_access, confined_program };
+struct boot_file {
+    const char *path;
+    const unsigned char *data;
+    unsigned size, label;
+};
+static struct boot_file boot_files[16];
+static unsigned boot_file_count;
+enum process_state { process_running, process_exited, process_faulted, process_timed_out };
+struct process {
+    unsigned pid;
+    const char *name;
+    enum process_domain domain;
+    volatile enum process_state state;
+};
+enum { history_size = 8 };
+static struct process processes[history_size];
+static struct process *active_process;
+static unsigned process_next, process_count, next_pid = 1;
+
+struct audit_event {
+    const struct boot_file *file;
+    unsigned pid;
+    const char *program;
+    enum process_domain domain;
+};
+static struct audit_event audit_events[history_size];
+static unsigned audit_count, audit_next;
+
+static const struct boot_file *find_file(const char *path, unsigned length)
+{
+    for (unsigned i = 0; i < boot_file_count; ++i) {
+        unsigned j = 0;
+        const char *name = boot_files[i].path;
+        while (j < length && name[j] && name[j] == path[j])
+            ++j;
+        if (j == length && name[j] == 0)
+            return &boot_files[i];
+    }
+    return 0;
+}
+
+static unsigned cerberus_read(unsigned path, unsigned length, unsigned destination, unsigned capacity)
+{
+    if (!length || length > 31 || path < user_base || path >= user_base + 4096u ||
+        length > user_base + 4096u - path || destination < user_base + 4096u ||
+        destination >= user_stack_top || capacity > user_stack_top - destination)
+        return (unsigned)-14;
+    const struct boot_file *file = find_file((const void *)path, length);
+    if (!file)
+        return (unsigned)-2;
+    if (active_process->domain != confined_program || file->label != public_file) {
+        audit_events[audit_next] = (struct audit_event){
+            file, active_process->pid, active_process->name, active_process->domain
+        };
+        audit_next = (audit_next + 1) % history_size;
+        if (audit_count < history_size) ++audit_count;
+        return (unsigned)-13;
+    }
+    unsigned count = capacity < file->size ? capacity : file->size;
+    unsigned char *output = (void *)destination;
+    for (unsigned i = 0; i < count; ++i)
+        output[i] = file->data[i];
+    return count;
+}
+
 int interrupt_dispatch(struct interrupt_frame *frame)
 {
     if (frame->vector == 32) {
         ++ticks;
         outb(0x20, 0x20);
         if ((frame->cs & 3u) == 3u && ticks - user_started >= 2u * timer_hz) {
+            active_process->state = process_timed_out;
             serial_write("User program timed out.\r\n");
             return 1;
         }
@@ -105,11 +173,16 @@ int interrupt_dispatch(struct interrupt_frame *frame)
     int user = (frame->cs & 3u) == 3u;
     if (user && frame->vector == 128) {
         if (frame->eax == 2) {
+            active_process->state = process_exited;
             serial_write("User program exited.\r\n");
             return 1;
         }
-        if (frame->eax == 1 && frame->ebx >= user_base && frame->ebx < user_base + 4096u &&
-            frame->ecx <= 256u && frame->ecx <= user_base + 4096u - frame->ebx) {
+        if (frame->eax == 3) {
+            frame->eax = cerberus_read(frame->ebx, frame->ecx, frame->edx, frame->esi);
+            return 0;
+        }
+        if (frame->eax == 1 && frame->ebx >= user_base && frame->ebx < user_stack_top &&
+            frame->ecx <= 256u && frame->ecx <= user_stack_top - frame->ebx) {
             const char *buffer = (const void *)frame->ebx;
             for (unsigned i = 0; i < frame->ecx; ++i) {
                 char byte[] = {buffer[i], 0};
@@ -138,6 +211,7 @@ int interrupt_dispatch(struct interrupt_frame *frame)
     }
     serial_write("\r\n");
     if (user) {
+        active_process->state = process_faulted;
         serial_write("User program terminated.\r\n");
         return 1;
     }
@@ -282,6 +356,51 @@ static unsigned char program_image[page_size] __attribute__((aligned(page_size))
 static unsigned program_size;
 enum { program_header_size = 4, page_user = 4 };
 
+static unsigned char boot_archive[65536];
+
+static unsigned read_le32(const unsigned char *data)
+{
+    return data[0] | ((unsigned)data[1] << 8) |
+        ((unsigned)data[2] << 16) | ((unsigned)data[3] << 24);
+}
+
+static int load_boot_files(const unsigned char *image, unsigned size)
+{
+    if (size > sizeof boot_archive)
+        return 0;
+    for (unsigned i = 0; i < size; ++i) boot_archive[i] = image[i];
+    unsigned count = 0, offset = 4;
+    while (offset < size) {
+        if (size - offset < 40 || count == sizeof boot_files / sizeof boot_files[0])
+            return 0;
+        const unsigned char *entry = boot_archive + offset;
+        unsigned label = read_le32(entry + 32), length = read_le32(entry + 36);
+        unsigned name_length = 0;
+        while (name_length < 32 && entry[name_length])
+            ++name_length;
+        offset += 40;
+        if (name_length < 2 || name_length == 32 || entry[0] != '/' ||
+            label < executable_file || label > protected_file || length > size - offset)
+            return 0;
+        for (unsigned i = 1; i < name_length; ++i) {
+            unsigned char c = entry[i];
+            if (!((c >= 'a' && c <= 'z') || c == '/' || c == '-' || c == '.' ||
+                (c >= '0' && c <= '9')))
+                return 0;
+        }
+        for (unsigned i = 0; i < count; ++i) {
+            const char *old = boot_files[i].path;
+            unsigned j = 0;
+            while (j < name_length && old[j] && old[j] == entry[j]) ++j;
+            if (j == name_length && old[j] == 0) return 0;
+        }
+        boot_files[count++] = (struct boot_file){(const char *)entry, boot_archive + offset, length, label};
+        offset += length;
+    }
+    boot_file_count = count;
+    return 1;
+}
+
 static void load_program(const unsigned *info)
 {
     if (!(info[0] & (1u << 3)) || !info[5])
@@ -292,12 +411,16 @@ static void load_program(const unsigned *info)
     }
     const unsigned *module = (const void *)info[6];
     unsigned start = module[0], end = module[1];
-    if (!start || end <= start || end - start <= program_header_size || end - start > page_size) {
+    if (!start || end <= start || end - start <= program_header_size) {
         serial_write("Invalid program module size.\r\n");
         return;
     }
     const unsigned char *image = (const void *)start;
-    if (image[0] != 'B' || image[1] != 'G' || image[2] != 'X' || image[3] != '1') {
+    if (image[0] == 'B' && image[1] == 'G' && image[2] == 'F' && image[3] == '1') {
+        if (!load_boot_files(image, end - start)) serial_write("Invalid boot filesystem.\r\n");
+        return;
+    }
+    if (end - start > page_size || image[0] != 'B' || image[1] != 'G' || image[2] != 'X' || image[3] != '1') {
         serial_write("Unsupported program module format.\r\n");
         return;
     }
@@ -306,21 +429,27 @@ static void load_program(const unsigned *info)
         program_image[i] = image[i];
 }
 
-static void run_user_image(unsigned physical, unsigned offset)
+static void run_user_image(unsigned physical, unsigned offset, const char *name,
+                           enum process_domain domain)
 {
+    active_process = &processes[process_next];
+    *active_process = (struct process){next_pid++, name, domain, process_running};
+    process_next = (process_next + 1) % history_size;
+    if (process_count < history_size) ++process_count;
     for (unsigned i = 0; i < sizeof user_stack; ++i)
         user_stack[i] = 0;
     user_table[0] = physical | page_present | page_user;
     __asm__ volatile ("invlpg (%0)" : : "r"(user_base) : "memory");
     user_started = ticks;
     enter_user(user_base + offset, user_stack_top);
+    active_process = 0;
     user_table[0] = 0;
     __asm__ volatile ("invlpg (%0)" : : "r"(user_base) : "memory");
 }
 
-static void run_user_demo(const char *entry)
+static void run_user_demo(const char *entry, const char *name)
 {
-    run_user_image((unsigned)user_demo_start, (unsigned)entry - (unsigned)user_demo_start);
+    run_user_image((unsigned)user_demo_start, (unsigned)entry - (unsigned)user_demo_start, name, no_file_access);
 }
 extern const char kernel_start[], kernel_writable_start[];
 
@@ -407,6 +536,67 @@ static int same_command(const char *line, const char *command)
     return *line == *command;
 }
 
+static unsigned text_length(const char *text)
+{
+    unsigned length = 0;
+    while (text[length]) ++length;
+    return length;
+}
+
+static void run_file(const char *path)
+{
+    const struct boot_file *file = find_file(path, text_length(path));
+    if (!file || file->label != executable_file || file->size <= program_header_size ||
+        file->size > sizeof program_image || read_le32(file->data) != 0x31584742u) {
+        serial_write("No runnable BGX1 file at that path.\r\n");
+        return;
+    }
+    for (unsigned i = 0; i < sizeof program_image; ++i)
+        program_image[i] = i < file->size ? file->data[i] : 0;
+    run_user_image((unsigned)program_image, program_header_size, file->path, confined_program);
+}
+
+static void show_audit(void)
+{
+    if (!audit_count) serial_write("No Cerberus denials.\r\n");
+    for (unsigned i = 0; i < audit_count; ++i) {
+        const struct audit_event *event = &audit_events[(audit_next + history_size - audit_count + i) % history_size];
+        const struct boot_file *file = event->file;
+        serial_write("Cerberus: pid=");
+        serial_number(event->pid, 10);
+        serial_write(" program=");
+        serial_write(event->program);
+        serial_write(event->domain == confined_program ? " domain=confined" : " domain=none");
+        serial_write(" operation=read path=");
+        serial_write(file->path);
+        serial_write(file->label == protected_file ? " type=protected" : " type=executable");
+        serial_write(" denied (no matching allow rule)\r\n");
+    }
+}
+
+static void show_processes(void)
+{
+    const char *const states[] = {"running", "exited", "faulted", "timed out"};
+    serial_write("PID  STATE  PROGRAM\r\n");
+    for (unsigned i = 0; i < process_count; ++i) {
+        const struct process *process = &processes[(process_next + history_size - process_count + i) % history_size];
+        serial_number(process->pid, 10);
+        serial_write("  ");
+        serial_write(states[process->state]);
+        serial_write("  ");
+        serial_write(process->name);
+        serial_write("\r\n");
+    }
+}
+
+static int command_prefix(const char *line, const char *prefix)
+{
+    while (*prefix) {
+        if (*line++ != *prefix++) return 0;
+    }
+    return 1;
+}
+
 static void console(void)
 {
     char line[64];
@@ -428,7 +618,7 @@ static void console(void)
             line[length] = 0;
             serial_write("\r\n");
             if (same_command(line, "help"))
-                serial_write("Commands: help, about, uptime, meminfo, memtest, vmtest, trap, userdemo, userfault, userwrite, run\r\n");
+                serial_write("Commands: help, about, uptime, meminfo, memtest, vmtest, trap, userdemo, userfault, userwrite, ls, cat <path>, run [path], ps, cerberus audit\r\n");
             else if (same_command(line, "about"))
                 serial_write("Barghest Kernel / x86\r\n");
             else if (same_command(line, "uptime")) {
@@ -444,14 +634,37 @@ static void console(void)
             } else if (same_command(line, "trap")) {
                 __asm__ volatile ("int3");
             } else if (same_command(line, "userdemo")) {
-                run_user_demo(user_demo_start);
+                run_user_demo(user_demo_start, "userdemo");
             } else if (same_command(line, "userfault")) {
-                run_user_demo(user_demo_fault);
+                run_user_demo(user_demo_fault, "userfault");
             } else if (same_command(line, "userwrite")) {
-                run_user_demo(user_demo_write_fault);
+                run_user_demo(user_demo_write_fault, "userwrite");
+            } else if (same_command(line, "ls")) {
+                for (unsigned i = 0; i < boot_file_count; ++i) {
+                    serial_write(boot_files[i].path);
+                    serial_write("\r\n");
+                }
+            } else if (command_prefix(line, "cat ")) {
+                const char *path = line + 4;
+                const struct boot_file *file = find_file(path, text_length(path));
+                if (!file || file->label != public_file)
+                    serial_write("No public file at that path.\r\n");
+                else
+                    for (unsigned i = 0; i < file->size; ++i) {
+                        char byte[] = {(char)file->data[i], 0};
+                        serial_write(byte);
+                    }
+            } else if (command_prefix(line, "run ")) {
+                run_file(line + 4);
+            } else if (same_command(line, "ps")) {
+                show_processes();
+            } else if (same_command(line, "cerberus audit")) {
+                show_audit();
             } else if (same_command(line, "run")) {
                 if (program_size)
-                    run_user_image((unsigned)program_image, program_header_size);
+                    run_user_image((unsigned)program_image, program_header_size, "boot module", no_file_access);
+                else if (boot_file_count)
+                    run_file("/bin/hello");
                 else
                     serial_write("No boot program loaded.\r\n");
             } else if (length)

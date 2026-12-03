@@ -32,11 +32,27 @@ The console runs in supervisor mode. Built-in user programs have a separate
 stack, a read-only code page, and a minimal `int 0x80` interface for write and
 exit. This prototype runs one user program at a time.
 
-`make run` passes the separately built `build/hello.bgx` to QEMU. Use
-`make run PROGRAM=` to boot without it, or set `PROGRAM` to another BGX1 image.
-The image starts with four ASCII bytes `BGX1`, followed by 32-bit x86 code.
-The kernel maps the image read-only at `0x00800000` and enters at offset 4.
-The total image fits in one 4 KiB page. A run is limited to two seconds of
-PIT ticks.
-Press Ctrl+C to exit QEMU.
-`make` alone builds `build/barghest.elf`.
+## Boot filesystem and Cerberus
+
+`make run` builds a read-only boot archive with Python 3 and passes it to QEMU.
+At the console, try:
+
+```text
+ls
+cat /docs/welcome
+run /bin/hello
+run /bin/about
+run /bin/cerberus
+cerberus audit
+ps
+```
+
+Cerberus assigns named programs to a confined domain. Its read syscall
+allows files labeled public and denies other labels by default. The console
+shows the last eight denials with the PID and program path. The `ps` command
+shows the last eight program runs, including their exit or fault status. File writes and policy configuration are not
+implemented.
+
+Use `make run PROGRAM=` to boot without a module, or pass a legacy BGX1 image
+with `make run PROGRAM=build/hello.bgx`. Programs are limited to one 4 KiB page
+and two seconds of PIT ticks per run.
